@@ -1003,7 +1003,13 @@ DLL_EXPORT int NET_Sleep_Timeout()
 
 	struct timeval tv;
 	tv.tv_sec = 0;
+#ifdef REHLDS_FIXES
+	// FIXED: sys_ticrate below 1 divided by zero here (SIGFPE under -pingboost 3).
+	// No frame limit then, so keep the minimal sleep the clamp below gives.
+	tv.tv_usec = (fps > 0) ? (1000 / fps) * 1000 : 0; // TODO: entirely bad code, fix it completely
+#else
 	tv.tv_usec = (1000 / fps) * 1000; // TODO: entirely bad code, fix it completely
+#endif
 	if (tv.tv_usec <= 0)
 		tv.tv_usec = 1;
 
