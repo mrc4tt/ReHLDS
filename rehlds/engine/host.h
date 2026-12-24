@@ -55,6 +55,11 @@ extern cvar_t skill;
 extern cvar_t deathmatch;
 extern cvar_t coop;
 extern cvar_t sys_ticrate;
+#ifdef REHLDS_FIXES
+extern cvar_t sys_hibernate_ticrate;
+extern cvar_t sys_hibernate_delay;
+extern bool g_bHostHibernating;
+#endif
 extern cvar_t sys_timescale;
 extern cvar_t fps_max;
 extern cvar_t host_killtime;

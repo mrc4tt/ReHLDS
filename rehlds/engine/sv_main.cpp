@@ -3997,6 +3997,11 @@ void SV_ReadPackets(void)
 		if (*(uint32 *)net_message.data == 0xFFFFFFFF)
 		{
 			// Connectionless packet
+#ifdef REHLDS_FIXES
+			// Cached server queries are answered before the rate limiter, they cost one sendto
+			if (sv_rehlds_query_cache.value > 0.0f && Steam_QueryCache_HandlePacket(net_from, net_message.data, net_message.cursize))
+				continue;
+#endif
 			if (g_RehldsHookchains.m_SV_CheckConnectionLessRateLimits.callChain([](netadr_t& net_from, const uint8_t *, int) { return SV_CheckConnectionLessRateLimits(net_from); }, net_from, net_message.data, net_message.cursize))
 			{
 #ifdef REHLDS_FIXES
@@ -8666,6 +8671,9 @@ void SV_Init(void)
 	Cvar_RegisterVariable(&sv_rehlds_attachedentities_playeranimationspeed_fix);
 	Cvar_RegisterVariable(&sv_rehlds_local_gametime);
 	Cvar_RegisterVariable(&sv_rehlds_send_mapcycle);
+#ifdef REHLDS_FIXES
+	Cvar_RegisterVariable(&sv_rehlds_query_cache);
+#endif
 	Cvar_RegisterVariable(&sv_rehlds_maxclients_from_single_ip);
 
 	Cvar_RegisterVariable(&sv_rollspeed);

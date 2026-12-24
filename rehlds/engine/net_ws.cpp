@@ -28,6 +28,11 @@
 
 #include "precompiled.h"
 
+#ifndef _WIN32
+#include <poll.h>
+#include <sys/syscall.h>
+#endif
+
 qboolean net_thread_initialized;
 
 loopback_t loopbacks[2];
@@ -740,11 +745,153 @@ qboolean NET_LagPacket(qboolean newdata, netsrc_t sock, netadr_t *from, sizebuf_
 	return TRUE;
 }
 
+#if defined(REHLDS_FIXES) && !defined(_WIN32)
+// Batched receive for the server socket: one recvmmsg() pulls up to NET_RECV_BATCH
+// datagrams, and a short batch tells us the kernel queue is empty so the trailing
+// EWOULDBLOCK recvfrom() is skipped as well. Disable with -norecvmmsg.
+const int NET_RECV_BATCH = 32;
+
+struct net_recvbatch_t
+{
+	int count;		// datagrams in the batch
+	int next;		// next datagram to hand out
+	bool drained;	// kernel queue was empty after the last batch
+	bool disabled;	// recvmmsg not usable, fall back to recvfrom
+	struct mmsghdr msgs[NET_RECV_BATCH];
+	struct iovec iov[NET_RECV_BATCH];
+	struct sockaddr_in from[NET_RECV_BATCH];
+	unsigned char data[NET_RECV_BATCH][MAX_UDP_PACKET];
+};
+
+static net_recvbatch_t g_netRecvBatch;
+
+static bool NET_UseRecvBatch(netsrc_t sock)
+{
+	static int allowed = -1;
+	if (allowed == -1)
+	{
+		// The testsuite records/replays every recvfrom() call, keep it on the old path
+		allowed = (g_RehldsRuntimeConfig.testPlayerMode == TPM_DISABLE && !COM_CheckParm("-norecvmmsg")) ? 1 : 0;
+	}
+
+	return allowed == 1 && sock == NS_SERVER && !g_netRecvBatch.disabled;
+}
+
+static void NET_ResetRecvBatch()
+{
+	g_netRecvBatch.count = 0;
+	g_netRecvBatch.next = 0;
+	g_netRecvBatch.drained = false;
+}
+
+// Same contract as recvfrom(): returns datagram length, or -1 with errno set
+static int NET_RecvBatched(SOCKET net_socket, unsigned char *buf, int buflen, struct sockaddr *from, socklen_t *fromlen)
+{
+	net_recvbatch_t *b = &g_netRecvBatch;
+
+	if (b->next >= b->count)
+	{
+		if (b->drained)
+		{
+			// Queue was already seen empty, report it once without a syscall
+			b->drained = false;
+			errno = EWOULDBLOCK;
+			return -1;
+		}
+
+		for (int i = 0; i < NET_RECV_BATCH; i++)
+		{
+			b->iov[i].iov_base = b->data[i];
+			b->iov[i].iov_len = sizeof(b->data[i]);
+
+			Q_memset(&b->msgs[i], 0, sizeof(b->msgs[i]));
+			b->msgs[i].msg_hdr.msg_iov = &b->iov[i];
+			b->msgs[i].msg_hdr.msg_iovlen = 1;
+			b->msgs[i].msg_hdr.msg_name = &b->from[i];
+			b->msgs[i].msg_hdr.msg_namelen = sizeof(b->from[i]);
+		}
+
+		b->count = 0;
+		b->next = 0;
+
+		// Raw syscall: the recvmmsg() wrapper is GLIBC_2.12, above the compat ceiling
+		// checked by version/glibc_test.sh
+		int n = (int)syscall(SYS_recvmmsg, net_socket, b->msgs, NET_RECV_BATCH, MSG_DONTWAIT, NULL);
+		if (n <= 0)
+		{
+			if (n < 0 && (errno == ENOSYS || errno == EINVAL || errno == EPERM))
+			{
+				// Old kernel or filtered by seccomp
+				b->disabled = true;
+				return recvfrom(net_socket, (char *)buf, buflen, 0, from, fromlen);
+			}
+
+			if (n == 0)
+				errno = EWOULDBLOCK;
+
+			return -1;
+		}
+
+		b->count = n;
+		b->drained = (n < NET_RECV_BATCH);
+	}
+
+	int i = b->next++;
+	int len = (int)b->msgs[i].msg_len;
+	if (len > buflen)
+		len = buflen;
+
+	Q_memcpy(buf, b->data[i], len);
+
+	socklen_t namelen = b->msgs[i].msg_hdr.msg_namelen;
+	if (namelen > *fromlen)
+		namelen = *fromlen;
+
+	Q_memcpy(from, &b->from[i], namelen);
+	*fromlen = namelen;
+	return len;
+}
+#endif // defined(REHLDS_FIXES) && !defined(_WIN32)
+
+#ifdef REHLDS_FIXES
+// Waits up to `seconds` (0 = just poll) for a datagram on the socket.
+// Returns true when one is ready to be read.
+bool NET_WaitForPacket(netsrc_t sock, double seconds)
+{
+#ifndef _WIN32
+	SOCKET net_socket = ip_sockets[sock];
+	if (net_socket == INV_SOCK)
+		return false;
+
+	// Datagrams already pulled out of the kernel by a batch
+	if (sock == NS_SERVER && g_netRecvBatch.next < g_netRecvBatch.count)
+		return true;
+
+	struct pollfd pfd;
+	pfd.fd = net_socket;
+	pfd.events = POLLIN;
+	pfd.revents = 0;
+
+	int timeout = 0;
+	if (seconds > 0.0)
+		timeout = (int)(seconds * 1000.0) + 1;
+
+	return poll(&pfd, 1, timeout) > 0 && (pfd.revents & POLLIN);
+#else
+	return false;
+#endif // _WIN32
+}
+#endif // REHLDS_FIXES
+
 void NET_FlushSocket(netsrc_t sock)
 {
 	SOCKET net_socket = ip_sockets[sock];
 	if (net_socket != INV_SOCK)
 	{
+#if defined(REHLDS_FIXES) && !defined(_WIN32)
+		if (sock == NS_SERVER)
+			NET_ResetRecvBatch();
+#endif
 		struct sockaddr from;
 		socklen_t fromlen;
 		unsigned char buf[MAX_UDP_PACKET];
@@ -887,6 +1034,11 @@ qboolean NET_QueuePacket(netsrc_t sock)
 
 			struct sockaddr from;
 			socklen_t fromlen = sizeof(from);
+#if defined(REHLDS_FIXES) && !defined(_WIN32)
+			if (NET_UseRecvBatch(sock))
+				ret = NET_RecvBatched(net_socket, buf, sizeof buf, &from, &fromlen);
+			else
+#endif
 			ret = CRehldsPlatformHolder::get()->recvfrom(net_socket, (char *)buf, sizeof buf, 0, &from, &fromlen);
 			if (ret == -1)
 			{
@@ -1531,6 +1683,52 @@ SOCKET NET_IPSocket(char *net_interface, int port, qboolean multicast)
 	}
 #endif // _WIN32
 
+#if defined(REHLDS_FIXES) && !defined(_WIN32)
+	// Bigger kernel buffers so bursts (map change, query floods, a late frame) are queued
+	// instead of dropped. -rcvbuf/-sndbuf <bytes> override, 0 keeps the kernel default.
+	// The kernel silently caps the request at net.core.rmem_max/wmem_max.
+	if (!multicast)
+	{
+		static const struct { const char *parm; int optname; int def; const char *name; } bufopts[] =
+		{
+			{ "-rcvbuf", SO_RCVBUF, 1024 * 1024, "SO_RCVBUF" },
+			{ "-sndbuf", SO_SNDBUF, 512 * 1024, "SO_SNDBUF" },
+		};
+
+		for (size_t n = 0; n < ARRAYSIZE(bufopts); n++)
+		{
+			int want = bufopts[n].def;
+			int parm = COM_CheckParm((char *)bufopts[n].parm);
+			if (parm && parm + 1 < com_argc && com_argv[parm + 1])
+				want = Q_atoi(com_argv[parm + 1]);
+
+			if (want <= 0)
+				continue;
+
+			int cur = 0;
+			socklen_t curlen = sizeof(cur);
+
+			// Linux reports twice the usable size, never shrink what the kernel already gives
+			if (getsockopt(newsocket, SOL_SOCKET, bufopts[n].optname, (char *)&cur, &curlen) == 0 && cur / 2 >= want)
+				continue;
+
+			if (setsockopt(newsocket, SOL_SOCKET, bufopts[n].optname, (char *)&want, sizeof(want)) == SOCKET_ERROR)
+			{
+				Con_Printf("WARNING: UDP_OpenSocket: port: %d  setsockopt %s: %s\n", port, bufopts[n].name, NET_ErrorString(NET_GetLastError()));
+				continue;
+			}
+
+			cur = 0;
+			curlen = sizeof(cur);
+			if (getsockopt(newsocket, SOL_SOCKET, bufopts[n].optname, (char *)&cur, &curlen) == 0 && cur / 2 < want)
+			{
+				Con_Printf("UDP_OpenSocket: port: %d  %s capped by kernel at %d bytes (wanted %d), raise net.core.%s\n",
+					port, bufopts[n].name, cur / 2, want, bufopts[n].optname == SO_RCVBUF ? "rmem_max" : "wmem_max");
+			}
+		}
+	}
+#endif // defined(REHLDS_FIXES) && !defined(_WIN32)
+
 	struct sockaddr_in address;
 
 	if (net_interface && *net_interface && Q_stricmp(net_interface, "localhost"))
@@ -1596,6 +1794,19 @@ void NET_OpenIP()
 	{
 		int port = (int)iphostport.value;
 
+#ifdef REHLDS_FIXES
+		// -port on the command line always wins over ip_hostport/hostport/port set by configs
+		// (value already validated in NET_Init)
+		int argPort = COM_CheckParm("-port");
+		int cmdlinePort = (argPort && argPort + 1 < com_argc && com_argv[argPort + 1]) ? Q_atoi(com_argv[argPort + 1]) : 0;
+		if (NET_CheckPort(cmdlinePort))
+		{
+			port = cmdlinePort;
+			if ((int)hostport.value != port)
+				Cvar_SetValue("hostport", (float)port);
+		}
+		else
+#endif
 		if (!NET_CheckPort(port))
 		{
 			port = (int)hostport.value;
@@ -1897,6 +2108,10 @@ void NET_Config(qboolean multiplayer)
 	{
 		NET_ThreadLock();
 
+#if defined(REHLDS_FIXES) && !defined(_WIN32)
+		NET_ResetRecvBatch();
+#endif
+
 		for (int sock = 0; sock < NS_MAX; sock++)
 		{
 			if (ip_sockets[sock] != INV_SOCK)
@@ -1996,8 +2211,20 @@ void NET_Init()
 		noip = TRUE;
 
 	int port = COM_CheckParm("-port");
+#ifdef REHLDS_FIXES
+	if (port)
+	{
+		// Refuse to start instead of silently falling back to the default port
+		int value = (port + 1 < com_argc && com_argv[port + 1]) ? Q_atoi(com_argv[port + 1]) : 0;
+		if (!NET_CheckPort(value))
+			Sys_Error("%s: Invalid -port value '%s'", __func__, (port + 1 < com_argc && com_argv[port + 1]) ? com_argv[port + 1] : "");
+
+		Cvar_SetValue("hostport", (float)value);
+	}
+#else
 	if (port)
 		Cvar_SetValue("hostport", Q_atof(com_argv[port + 1]));
+#endif
 
 	int clockwindow_ = COM_CheckParm("-clockwindow");
 	if (clockwindow_)
