@@ -770,8 +770,9 @@ static bool NET_UseRecvBatch(netsrc_t sock)
 	static int allowed = -1;
 	if (allowed == -1)
 	{
-		// The testsuite records/replays every recvfrom() call, keep it on the old path
-		allowed = (g_RehldsRuntimeConfig.testPlayerMode == TPM_DISABLE && !COM_CheckParm("-norecvmmsg")) ? 1 : 0;
+		// The testsuite (record/replay of every recvfrom() call) is Windows-only, so there
+		// is nothing to keep on the old path here
+		allowed = COM_CheckParm("-norecvmmsg") ? 0 : 1;
 	}
 
 	return allowed == 1 && sock == NS_SERVER && !g_netRecvBatch.disabled;
