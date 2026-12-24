@@ -241,6 +241,22 @@ DLL_EXPORT void Host_WaitForNextFrame()
 		return;
 	}
 
+#ifdef REHLDS_FIXES
+	if (g_bHostHibernating)
+	{
+		// Sleep on the server socket instead of the clock, so a query, rcon or connect
+		// packet is served right away and not at the next slow frame.
+		double wait = s_nextFrameTime - Sys_FloatTime();
+		if (wait > 1.0)
+			wait = 1.0;
+
+		if (wait > 0.0)
+			NET_WaitForPacket(NS_SERVER, wait);
+
+		return;
+	}
+#endif
+
 	const double deadline = s_nextFrameTime;
 	double now = Sys_FloatTime();
 	double remain = deadline - now;

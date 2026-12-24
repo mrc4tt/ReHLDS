@@ -163,3 +163,9 @@ CSteam3Server *Steam3Server();
 CSteam3Client *Steam3Client();
 void Master_SetMaster_f();
 void Steam_HandleIncomingPacket(byte *data, int len, int fromip, uint16 port);
+
+#ifdef REHLDS_FIXES
+extern cvar_t sv_rehlds_query_cache;
+void Steam_SendOutgoingPackets();
+bool Steam_QueryCache_HandlePacket(const netadr_t &from, const byte *data, int len);
+#endif

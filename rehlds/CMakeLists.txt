@@ -22,6 +22,8 @@ project(engine CXX)
 
 option(DEBUG "Build with debug information." OFF)
 option(USE_STATIC_LIBSTDC "Enables static linking libstdc++." OFF)
+option(USE_LTO "Enables link-time optimization (GCC/Clang)." OFF)
+set(TARGET_ARCH "" CACHE STRING "Value for -march (e.g. x86-64-v2, x86-64-v3, native). Empty keeps -mtune=generic -msse3.")
 
 set(CMAKE_CXX_STANDARD 14)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -85,6 +87,21 @@ endif()
 # GCC >= 8.3
 if (CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 8.0)
 	set(COMPILE_FLAGS "${COMPILE_FLAGS} -fcf-protection=none")
+endif()
+
+if (NOT "$ENV{CXX}" MATCHES "icpc")
+	# Binary only runs on CPUs that support the selected level
+	if (TARGET_ARCH)
+		set(COMPILE_FLAGS "${COMPILE_FLAGS} -march=${TARGET_ARCH} -mfpmath=sse")
+	endif()
+
+	if (USE_LTO AND NOT DEBUG)
+		set(COMPILE_FLAGS "${COMPILE_FLAGS} -flto")
+		set(LINK_FLAGS "${LINK_FLAGS} -flto -O3")
+		if (NOT "$ENV{CXX}" MATCHES "clang")
+			set(LINK_FLAGS "${LINK_FLAGS} -flto=auto -fuse-linker-plugin")
+		endif()
+	endif()
 endif()
 
 if (NOT DEBUG)

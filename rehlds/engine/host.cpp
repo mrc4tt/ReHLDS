@@ -148,6 +148,10 @@ void Host_InitLocal(void)
 	HostPerf_Init();
 	Cvar_RegisterVariable(&host_killtime);
 	Cvar_RegisterVariable(&sys_ticrate);
+#ifdef REHLDS_FIXES
+	Cvar_RegisterVariable(&sys_hibernate_ticrate);
+	Cvar_RegisterVariable(&sys_hibernate_delay);
+#endif
 	Cvar_RegisterVariable(&sys_timescale);
 	Cvar_HookVariable(sys_timescale.name, &sys_timescale_hook);
 
@@ -665,6 +669,78 @@ void Host_ClearMemory(qboolean bQuiet)
 	SV_ClearClientStates();
 }
 
+#ifdef REHLDS_FIXES
+// Hibernation: an empty dedicated server drops to sys_hibernate_ticrate frames per
+// second instead of burning a core at sys_ticrate. Any datagram on the server
+// socket (query, rcon, connect) brings it back to full rate at once, and it stays
+// there for as long as a real client occupies a slot.
+cvar_t sys_hibernate_ticrate = { "sys_hibernate_ticrate", "0", 0, 0.0f, NULL };	// 0 = off
+cvar_t sys_hibernate_delay = { "sys_hibernate_delay", "10", 0, 0.0f, NULL };	// seconds empty before hibernating
+
+bool g_bHostHibernating = false;
+
+const float HIBERNATE_MIN_FPS = 5.0f;		// host_frametime is clamped to 0.25s, stay well clear of it
+const double HIBERNATE_PACKET_HOLD = 0.1;	// seconds at full rate after a datagram
+
+// Returns the frame rate to run at, `fps` when the server must stay awake
+static float Host_HibernateFps(float fps)
+{
+	static double lastOccupied = 0.0;
+	static double wakeUntil = 0.0;
+	static bool wasEmpty = false;
+
+	float hibernateFps = sys_hibernate_ticrate.value;
+
+	g_bHostHibernating = false;
+
+	if (hibernateFps <= 0.0f || !g_psv.active)
+	{
+		wasEmpty = false;
+		lastOccupied = realtime;
+		return fps;
+	}
+
+	if (hibernateFps < HIBERNATE_MIN_FPS)
+		hibernateFps = HIBERNATE_MIN_FPS;
+
+	if (hibernateFps >= fps)
+		return fps;
+
+	// Bots do not keep the server awake, HLTV proxies and connecting players do
+	for (int i = 0; i < g_psvs.maxclients; i++)
+	{
+		client_t *cl = &g_psvs.clients[i];
+		if ((cl->active || cl->spawned || cl->connected) && !cl->fakeclient)
+		{
+			lastOccupied = realtime;
+			break;
+		}
+	}
+
+	bool empty = (realtime - lastOccupied >= sys_hibernate_delay.value);
+	if (empty != wasEmpty)
+	{
+		wasEmpty = empty;
+		if (empty)
+			Con_Printf("Server is empty, hibernating at %i fps\n", (int)hibernateFps);
+		else
+			Con_Printf("Server is waking up from hibernation\n");
+	}
+
+	if (!empty)
+		return fps;
+
+	if (NET_WaitForPacket(NS_SERVER, 0.0))
+		wakeUntil = realtime + HIBERNATE_PACKET_HOLD;
+
+	if (realtime < wakeUntil)
+		return fps;
+
+	g_bHostHibernating = true;
+	return hibernateFps;
+}
+#endif // REHLDS_FIXES
+
 qboolean Host_FilterTime(float time)
 {
 	float fps;
@@ -690,6 +766,11 @@ qboolean Host_FilterTime(float time)
 			fps = Q_atof(com_argv[command_line_ticrate + 1]);
 		else
 			fps = sys_ticrate.value;
+
+#ifdef REHLDS_FIXES
+		if (fps > 0.0f)
+			fps = Host_HibernateFps(fps);
+#endif
 
 		if (fps > 0.0f)
 		{

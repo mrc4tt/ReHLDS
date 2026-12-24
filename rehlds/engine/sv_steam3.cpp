@@ -282,6 +282,11 @@ void CSteam3Server::Activate()
 		if (m_bLanOnly)
 			eSMode = eServerModeNoAuthentication;
 
+#ifdef REHLDS_FIXES
+		// Advertise the port the game socket is actually bound to, not whatever the cvars say now
+		gamePort = (net_local_adr.type == NA_IP) ? ntohs(net_local_adr.port) : 0;
+		if (gamePort == 0)
+#endif
 		gamePort = (int)iphostport.value;
 		if (gamePort == 0)
 			gamePort = (int)hostport.value;
@@ -486,6 +491,9 @@ void CSteam3Server::RunFrame()
 	{
 		s_fLastRunSendPackets = fCurTime;
 
+#ifdef REHLDS_FIXES
+		Steam_SendOutgoingPackets();
+#else
 		uint16 port;
 		uint32 ip;
 		int iLen = CRehldsPlatformHolder::get()->SteamGameServer()->GetNextOutgoingPacket(szOutBuf, sizeof(szOutBuf), &ip, &port);
@@ -500,6 +508,7 @@ void CSteam3Server::RunFrame()
 
 			iLen = CRehldsPlatformHolder::get()->SteamGameServer()->GetNextOutgoingPacket(szOutBuf, sizeof(szOutBuf), &ip, &port);
 		}
+#endif // REHLDS_FIXES
 	}
 }
 
@@ -927,3 +936,320 @@ void Steam_HandleIncomingPacket(byte *data, int len, int fromip, uint16 port)
 {
 	CRehldsPlatformHolder::get()->SteamGameServer()->HandleIncomingPacket(data, len, fromip, port);
 }
+
+#ifdef REHLDS_FIXES
+
+// ---------------------------------------------------------------------------
+// Server query cache (A2S_INFO / A2S_PLAYER / A2S_RULES)
+//
+// Steam builds every query response from scratch and the engine only lets
+// max_queries_sec_global of them through, so a query flood makes the server
+// vanish from browsers and monitoring. With sv_rehlds_query_cache > 0 the
+// engine asks Steam for each response at most once per that many seconds
+// (through a reserved, non-routable source address) and replays the stored
+// packets to everyone who passed the engine's own stateless challenge.
+// Requests without a valid challenge only get the 9 byte challenge reply,
+// so spoofed sources cannot be used for amplification.
+// If Steam does not hand out a response the packet goes down the stock path.
+// ---------------------------------------------------------------------------
+
+cvar_t sv_rehlds_query_cache = { "sv_rehlds_query_cache", "0", 0, 0.0f, nullptr };
+
+enum
+{
+	QC_INFO = 0,
+	QC_PLAYER,
+	QC_RULES,
+	QC_NUM
+};
+
+const uint32 QC_FAKE_IP = 0xC0000201;	// 192.0.2.1 (TEST-NET-1), host byte order
+const uint16 QC_FAKE_PORT = 27900;		// + QC_* type
+const int QC_MAX_PACKETS = 16;
+const int QC_MAX_PACKET_SIZE = 1400;
+const int QC_MAX_CHALLENGE_TRIES = 2;
+const double QC_REFRESH_INTERVAL = 0.1;	// min seconds between refresh attempts
+const double QC_STALE_GRACE = 5.0;		// serve a stale response this long while refreshing fails
+const double QC_CHALLENGE_LIFETIME = 30.0;
+
+static const char QC_INFO_PAYLOAD[] = "Source Engine Query";	// sent with the terminating zero
+
+struct qc_set_t
+{
+	int count;
+	uint16 len[QC_MAX_PACKETS];
+	byte data[QC_MAX_PACKETS][QC_MAX_PACKET_SIZE];
+};
+
+struct qc_entry_t
+{
+	double time;			// realtime the live set was stored, 0 = none
+	double lastRefresh;		// realtime of the last refresh attempt
+	int challengeTries;
+	bool overflow;			// pending set did not fit, drop it
+	int live;				// index of the set being served
+	qc_set_t sets[2];		// live + pending
+};
+
+static qc_entry_t g_queryCache[QC_NUM];
+
+static void QC_Inject(int type, bool hasChallenge, uint32 challenge)
+{
+	byte buf[64];
+	int len = 0;
+
+	*(uint32 *)buf = 0xFFFFFFFF;
+	len += 4;
+
+	if (type == QC_INFO)
+	{
+		buf[len++] = A2S_INFO;
+		Q_memcpy(buf + len, QC_INFO_PAYLOAD, sizeof(QC_INFO_PAYLOAD));
+		len += sizeof(QC_INFO_PAYLOAD);
+
+		if (hasChallenge)
+		{
+			Q_memcpy(buf + len, &challenge, 4);
+			len += 4;
+		}
+	}
+	else
+	{
+		buf[len++] = (type == QC_PLAYER) ? A2S_PLAYER : A2S_RULES;
+
+		if (!hasChallenge)
+			challenge = 0xFFFFFFFF;
+
+		Q_memcpy(buf + len, &challenge, 4);
+		len += 4;
+	}
+
+	CRehldsPlatformHolder::get()->SteamGameServer()->HandleIncomingPacket(buf, len, QC_FAKE_IP, QC_FAKE_PORT + type);
+}
+
+// Returns true when the packet was addressed to the cache and must not hit the wire
+static bool QC_ConsumeOutgoing(uint32 ip, uint16 port, const byte *data, int len)
+{
+	if (ip != QC_FAKE_IP || port < QC_FAKE_PORT || port >= QC_FAKE_PORT + QC_NUM)
+		return false;
+
+	int type = port - QC_FAKE_PORT;
+	qc_entry_t *e = &g_queryCache[type];
+
+	if (len == 9 && *(uint32 *)data == 0xFFFFFFFF && data[4] == S2C_CHALLENGE)
+	{
+		// Steam wants its own challenge echoed first
+		if (e->challengeTries++ < QC_MAX_CHALLENGE_TRIES)
+		{
+			uint32 challenge;
+			Q_memcpy(&challenge, data + 5, 4);
+			QC_Inject(type, true, challenge);
+		}
+
+		return true;
+	}
+
+	qc_set_t *pending = &e->sets[e->live ^ 1];
+	if (len <= 4 || len > QC_MAX_PACKET_SIZE || pending->count >= QC_MAX_PACKETS)
+	{
+		e->overflow = true;
+		return true;
+	}
+
+	Q_memcpy(pending->data[pending->count], data, len);
+	pending->len[pending->count] = (uint16)len;
+	pending->count++;
+	return true;
+}
+
+static void QC_Commit()
+{
+	for (int type = 0; type < QC_NUM; type++)
+	{
+		qc_entry_t *e = &g_queryCache[type];
+		qc_set_t *pending = &e->sets[e->live ^ 1];
+
+		if (pending->count > 0 && !e->overflow)
+		{
+			e->live ^= 1;
+			e->time = realtime;
+		}
+
+		e->sets[e->live ^ 1].count = 0;
+		e->overflow = false;
+	}
+}
+
+void Steam_SendOutgoingPackets()
+{
+	char szOutBuf[4096];
+	uint16 port;
+	uint32 ip;
+	bool cached = false;
+
+	int iLen = CRehldsPlatformHolder::get()->SteamGameServer()->GetNextOutgoingPacket(szOutBuf, sizeof(szOutBuf), &ip, &port);
+	while (iLen > 0)
+	{
+		if (QC_ConsumeOutgoing(ip, port, (const byte *)szOutBuf, iLen))
+		{
+			cached = true;
+		}
+		else
+		{
+			netadr_t netAdr;
+			*((uint32*)&netAdr.ip[0]) = htonl(ip);
+			netAdr.port = htons(port);
+			netAdr.type = NA_IP;
+
+			NET_SendPacket(NS_SERVER, iLen, szOutBuf, netAdr);
+		}
+
+		iLen = CRehldsPlatformHolder::get()->SteamGameServer()->GetNextOutgoingPacket(szOutBuf, sizeof(szOutBuf), &ip, &port);
+	}
+
+	if (cached)
+		QC_Commit();
+}
+
+static void QC_Refresh(int type)
+{
+	qc_entry_t *e = &g_queryCache[type];
+
+	if (e->lastRefresh != 0.0 && realtime >= e->lastRefresh && realtime - e->lastRefresh < QC_REFRESH_INTERVAL)
+		return;
+
+	e->lastRefresh = realtime;
+	e->challengeTries = 0;
+
+	QC_Inject(type, false, 0);
+
+	// Steam normally queues the answer right away; if it does not, the regular
+	// outgoing pump in RunFrame picks it up a few milliseconds later.
+	Steam_SendOutgoingPackets();
+}
+
+static uint32 QC_Challenge(const netadr_t &from, int bucketOffset)
+{
+	static byte secret[16];
+	static bool secretReady = false;
+
+	if (!secretReady)
+	{
+		bool ok = false;
+#ifndef _WIN32
+		FILE *f = fopen("/dev/urandom", "rb");
+		if (f)
+		{
+			ok = fread(secret, 1, sizeof(secret), f) == sizeof(secret);
+			fclose(f);
+		}
+#endif
+		if (!ok)
+		{
+			double t = Sys_FloatTime();
+			time_t now = time(nullptr);
+			int32 r[2] = { RandomLong(0, 0x7FFFFFFF), RandomLong(0, 0x7FFFFFFF) };
+
+			MD5Context_t seed;
+			MD5Init(&seed);
+			MD5Update(&seed, (const unsigned char *)&t, sizeof(t));
+			MD5Update(&seed, (const unsigned char *)&now, sizeof(now));
+			MD5Update(&seed, (const unsigned char *)r, sizeof(r));
+			void *stackAddr = &seed;
+			MD5Update(&seed, (const unsigned char *)&stackAddr, sizeof(stackAddr));
+			MD5Final(secret, &seed);
+		}
+
+		secretReady = true;
+	}
+
+	int32 bucket = (int32)(realtime / QC_CHALLENGE_LIFETIME) + bucketOffset;
+
+	unsigned char digest[16];
+	MD5Context_t ctx;
+	MD5Init(&ctx);
+	MD5Update(&ctx, secret, sizeof(secret));
+	MD5Update(&ctx, (const unsigned char *)from.ip, 4);
+	MD5Update(&ctx, (const unsigned char *)&bucket, sizeof(bucket));
+	MD5Final(digest, &ctx);
+
+	uint32 challenge;
+	Q_memcpy(&challenge, digest, 4);
+
+	// 0 and -1 mean "no challenge" on the wire
+	if (challenge == 0 || challenge == 0xFFFFFFFF)
+		challenge = 0x5EED5EED;
+
+	return challenge;
+}
+
+bool Steam_QueryCache_HandlePacket(const netadr_t &from, const byte *data, int len)
+{
+	float ttl = sv_rehlds_query_cache.value;
+	if (ttl <= 0.0f || from.type != NA_IP || len < 9)
+		return false;
+
+	int type;
+	bool hasChallenge = false;
+	uint32 challenge = 0;
+
+	switch (data[4])
+	{
+	case A2S_INFO:
+		if (len < 5 + (int)sizeof(QC_INFO_PAYLOAD) || Q_memcmp(data + 5, QC_INFO_PAYLOAD, sizeof(QC_INFO_PAYLOAD)) != 0)
+			return false;
+
+		type = QC_INFO;
+		if (len >= 5 + (int)sizeof(QC_INFO_PAYLOAD) + 4)
+		{
+			hasChallenge = true;
+			Q_memcpy(&challenge, data + 5 + sizeof(QC_INFO_PAYLOAD), 4);
+		}
+		break;
+
+	case A2S_PLAYER:
+	case A2S_RULES:
+		type = (data[4] == A2S_PLAYER) ? QC_PLAYER : QC_RULES;
+		hasChallenge = true;
+		Q_memcpy(&challenge, data + 5, 4);
+		break;
+
+	default:
+		return false;
+	}
+
+	if (!Steam3Server() || !CRehldsPlatformHolder::get()->SteamGameServer())
+		return false;
+
+	// Banned addresses keep getting the stock treatment
+	if (SV_FilterPacket())
+		return false;
+
+	qc_entry_t *e = &g_queryCache[type];
+
+	if (e->time == 0.0 || realtime < e->time || realtime - e->time > ttl)
+		QC_Refresh(type);
+
+	// Nothing usable from Steam: let the stock path answer, challenge included
+	if (e->time == 0.0 || realtime < e->time || realtime - e->time > ttl + QC_STALE_GRACE)
+		return false;
+
+	uint32 expected = QC_Challenge(from, 0);
+	if (!hasChallenge || (challenge != expected && challenge != QC_Challenge(from, -1)))
+	{
+		byte reply[9];
+		*(uint32 *)reply = 0xFFFFFFFF;
+		reply[4] = S2C_CHALLENGE;
+		Q_memcpy(reply + 5, &expected, 4);
+		NET_SendPacket(NS_SERVER, sizeof(reply), reply, from);
+		return true;
+	}
+
+	const qc_set_t *set = &e->sets[e->live];
+	for (int i = 0; i < set->count; i++)
+		NET_SendPacket(NS_SERVER, set->len[i], (void *)set->data[i], from);
+
+	return true;
+}
+
+#endif // REHLDS_FIXES
