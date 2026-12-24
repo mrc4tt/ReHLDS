@@ -987,6 +987,13 @@ void Netchan_AddBufferToList(fragbuf_t **pplist, fragbuf_t *pbuf)
 		return;
 	}
 
+	if (FRAG_GETID((*pplist)->bufferid) > FRAG_GETID(pbuf->bufferid))
+	{
+		pbuf->next = *pplist;
+		*pplist = pbuf;
+		return;
+	}
+
 	pprev = *pplist;
 	while (pprev->next)
 	{
@@ -997,7 +1004,7 @@ void Netchan_AddBufferToList(fragbuf_t **pplist, fragbuf_t *pbuf)
 		if (id1 > id2)
 		{
 			// Insert here
-			pbuf->next = n->next;
+			pbuf->next = n;
 			pprev->next = pbuf;
 			return;
 		}
