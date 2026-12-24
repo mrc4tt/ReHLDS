@@ -965,8 +965,10 @@ enum
 
 const uint32 QC_FAKE_IP = 0xC0000201;	// 192.0.2.1 (TEST-NET-1), host byte order
 const uint16 QC_FAKE_PORT = 27900;		// + QC_* type
-const int QC_MAX_PACKETS = 16;
-const int QC_MAX_PACKET_SIZE = 1400;
+// Steam hands over whole responses (a long A2S_RULES is one packet of up to 4096 bytes),
+// NET_SendPacket splits them on the wire
+const int QC_MAX_PACKETS = 4;
+const int QC_MAX_PACKET_SIZE = 4096;
 const int QC_MAX_CHALLENGE_TRIES = 2;
 const double QC_REFRESH_INTERVAL = 0.1;	// min seconds between refresh attempts
 const double QC_STALE_GRACE = 5.0;		// serve a stale response this long while refreshing fails
